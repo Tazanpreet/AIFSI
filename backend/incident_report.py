@@ -112,3 +112,46 @@ def build_html(inc: dict) -> str:
         p += ["<h2>AI-written summary (local model, review before use)</h2>", f"<p>{e(inc['ai_summary'])}</p>"]
     p += [f"<p class='muted'>{e(DISCLAIMER)}</p>", "</body></html>"]
     return "".join(p)
+
+
+def build_investigation_markdown(inv: dict, audit: list[dict] | None = None) -> str:
+    """Report for an ASFI 2.0 autonomous investigation (pure Python)."""
+    v = inv["verification"]
+    out = [
+        f"# Investigation #{inv['id']}: {inv['name']}", "",
+        f"**{inv['headline']}**", "",
+        "| Field | Value |", "|---|---|",
+        f"| Created (UTC) | {inv['created_at']} |",
+        f"| Lines read | {inv['summary']['total']} ({inv['summary']['failures']} classified failures, {inv['summary']['unknown']} unclear, {inv['summary'].get('benign', 0)} routine) |",
+        f"| Event ordering | {inv['summary']['ordering']} |",
+        f"| Certainty | {v['certainty']} ({v['score'] * 100:.0f}% of self-checks passed) |",
+        f"| Mode | {inv['mode']} (nothing was changed) |", "",
+    ]
+    if v["needs_human"]:
+        out += ["> Certainty is low: a human should review this before acting.", ""]
+    pz = inv.get("patient_zero")
+    if pz:
+        out += ["## First failure", "", f"Line {pz['line_no']}: `{_fence(pz['text'])}` ({pz['title']})", ""]
+    out += ["## Hypotheses", ""]
+    for h in inv["hypotheses"]:
+        out += [f"### {h['rank']}. {h['title']} - {h['role']} (score {h['score']:.2f})", ""]
+        out += [f"- {w}" for w in h["why"]]
+        out += [f"- Evidence line {e['line_no']}: `{_fence(e['text'])}`" for e in h["evidence"]]
+        out += [""]
+    if inv["cascade"]["edges"]:
+        out += ["## Cause and effect", ""]
+        out += [f"- {e['cause_title']} -> {e['effect_title']}: {e['reason']}" for e in inv["cascade"]["edges"]]
+        out += [""]
+    out += ["## Self-check", ""] + [f"- [{'x' if c['passed'] else ' '}] {c['name']}: {c['detail']}" for c in v["checks"]] + [""]
+    if v["gaps"]:
+        out += ["Gaps: " + " ".join(v["gaps"]), ""]
+    out += ["## Remediation plan", ""]
+    for p in inv["plan"]:
+        out += [f"{p['id'] + 1}. [{p['status']}] ({p['kind']}, {p['risk']} risk) {p['text']}"]
+        if p.get("dry_run"):
+            out += [f"   - {p['dry_run']}"]
+    out += [""]
+    if audit:
+        out += ["## Audit log", ""] + [f"- {a['created_at']} {a['event']}: {a['detail']}" for a in audit] + [""]
+    out += ["---", f"_{inv['note']}_", ""]
+    return "\n".join(out)

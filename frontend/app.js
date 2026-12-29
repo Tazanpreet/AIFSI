@@ -1,4 +1,4 @@
-// AI System Failure Investigator - frontend logic (plain JavaScript, no build step).
+// ASFI 2.0 Autonomous System Failure Investigator - frontend logic (plain JavaScript, no build step).
 // Every piece of log text is inserted with textContent, never innerHTML, so a malicious log line cannot run code.
 const $ = (id) => document.getElementById(id);
 
@@ -74,6 +74,7 @@ function showTab(name) {
     t.setAttribute("aria-selected", on);
   });
   document.querySelectorAll(".tabpane").forEach((p) => { p.hidden = p.id !== "tab-" + name; });
+  if (name === "auto") loadAutoHistory();
   if (name === "dashboard") loadDashboard();
   if (name === "overview") loadOverview();
 }
@@ -429,12 +430,129 @@ async function loadOverview() {
   }
 }
 
+// ------------------------------------------------------------------ Autonomous investigation tab (ASFI 2.0)
+const AUTO_SAMPLE = (() => {
+  const t = (min, sec = 0) => `2026-11-01 ${String(9 + Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  const lines = [`${t(0)} INFO [chat-api] request completed in 220 ms`, `${t(2)} INFO health check ok`];
+  for (let i = 0; i < 3; i++) lines.push(`${t(4 + i)} CRITICAL [embedding-worker] CUDA out of memory: tried to allocate ${3 + i}.2 GiB, gpu has 0.7 GiB free`);
+  for (let i = 0; i < 4; i++) lines.push(`${t(8 + i * 2)} ERROR [chat-api] request timed out after ${30 + i} s waiting for inference-gateway, latency p95 ${12 + i} s`);
+  for (let i = 0; i < 3; i++) lines.push(`${t(17 + i * 2)} ERROR [agent-core] agent called tool sql_query with invalid arguments; JSONDecodeError parsing function call output`);
+  lines.push(`${t(24)} ERROR [rag-service] vector search returned 0 results, empty context passed to llm`);
+  lines.push(`${t(26)} ERROR [summarizer] answer cites a source that does not exist; fact check failed`);
+  lines.push(`${t(28)} INFO health check ok`);
+  return lines.join("\n");
+})();
+let autoId = null;
+const CERT_CLASS = { high: "good", medium: "mid", low: "bad" };
+const MARK = { done: "\u2713", warning: "!", skipped: "\u2013" };
+
+function renderAuto(d) {
+  autoId = d.id;
+  $("autoResult").hidden = false;
+  $("autoHeadline").textContent = d.headline;
+  const v = d.verification;
+  const cert = $("autoCert");
+  cert.className = "badge " + (CERT_CLASS[v.certainty] || "mid");
+  cert.textContent = "certainty: " + v.certainty;
+  showMsg("autoNeeds", v.needs_human ? "Certainty is low: a human should review this before acting." : "");
+  const s = d.summary;
+  const tile = (k, val) => h("div", { class: "tile" }, h("div", { class: "v" }, val), h("div", { class: "k" }, k));
+  $("autoTiles").replaceChildren(tile("Lines read", s.total), tile("Classified failures", s.failures), tile("Unclear lines", s.unknown), tile("Routine lines set aside", s.benign ?? 0),
+    tile("Ordering", s.ordering), tile("Services seen", s.services.length || "n/a"));
+
+  $("autoTrace").replaceChildren(...d.trace.map((st) =>
+    h("li", { class: st.status }, h("span", { class: "mark" }, MARK[st.status] || "\u2022"), h("div", {}, h("b", {}, st.title), st.summary))));
+
+  const node = (label, title) => h("span", { class: "node", style: { background: colorOf(label) } }, title);
+  const titleOf = Object.fromEntries(d.hypotheses.map((x) => [x.label, x.title]));
+  const casc = $("autoCascade");
+  casc.replaceChildren();
+  if (!d.cascade.edges.length) casc.append(emptyNote("No known cause-and-effect pattern links the failure types in this log, so they are treated as independent."));
+  d.cascade.chains.forEach((chain) => casc.append(h("div", { class: "chain" },
+    chain.flatMap((l, i) => [i ? h("span", { class: "arrow" }, "\u2192") : null, node(l, titleOf[l] || pretty(l))]))));
+  d.cascade.edges.forEach((e) => casc.append(h("p", { class: "edge" }, h("b", {}, `${e.cause_title} \u2192 ${e.effect_title}`), ": " + e.reason +
+    (e.lag_seconds != null ? ` (first effect ${e.lag_seconds >= 60 ? Math.round(e.lag_seconds / 60) + " min" : e.lag_seconds + " s"} later)` : ""))));
+
+  const line = (e, cls) => h("div", { class: "logline " + (cls || "") }, h("b", {}, "line " + e.line_no), e.text);
+  $("autoHyps").replaceChildren(...d.hypotheses.map((x) => h("div", { class: "hyp" + (x.rank === 1 ? " lead" : "") },
+    h("header", {}, h("h3", {}, `${x.rank}. ${x.title}`), badge(x.severity, x.severity), h("span", { class: "role" }, `${x.role} \u00b7 score ${x.score.toFixed(2)}`)),
+    barRow("score", x.score, 1, x.score.toFixed(2), colorOf(x.label), x.rank === 1),
+    h("ul", { class: "why" }, x.why.map((w) => h("li", {}, w))),
+    ...x.evidence.map((e) => line(e)), ...x.context.map((e) => line(e, "ctx")))));
+
+  $("autoChecks").replaceChildren(...v.checks.map((c) => h("li", {}, h("span", { class: c.passed ? "ok" : "no" }, c.passed ? "\u2713 " : "\u2717 "), h("b", {}, c.name), " \u2013 " + c.detail)));
+  $("autoGaps").textContent = v.gaps.join(" ");
+  renderPlan(d.plan, d.audit || []);
+}
+
+function renderPlan(plan, audit) {
+  $("autoPlan").replaceChildren(...plan.map((p) => h("div", { class: "step " + p.status },
+    h("div", {}, h("div", { class: "t" }, `${p.id + 1}. ${p.text}`),
+      h("div", { class: "meta" }, h("span", { class: "pillx " + p.risk }, p.risk + " risk"), h("span", { class: "pillx" }, p.kind), h("span", {}, "status: " + p.status))),
+    p.status === "pending"
+      ? h("div", { class: "row tight" }, h("button", { class: "small primary", onclick: () => decide(p.id, "approve") }, "Approve (dry run)"), h("button", { class: "small", onclick: () => decide(p.id, "reject") }, "Reject"))
+      : null,
+    p.dry_run ? h("div", { class: "dry" }, p.dry_run) : null)));
+  $("autoAudit").replaceChildren(...audit.map((a) => h("li", {}, `${a.created_at.replace("T", " ").slice(0, 19)} \u00b7 ${a.event}: ${a.detail}`)));
+}
+
+async function decide(stepId, decision) {
+  try {
+    const r = await postJson(`/api/investigations/${autoId}/steps/${stepId}`, { decision });
+    const d = await api("/api/investigations/" + autoId);
+    renderPlan(d.plan, r.audit);
+  } catch (err) {
+    showMsg("autoError", "Could not record the decision: " + err.message);
+  }
+}
+
+async function runAuto() {
+  const text = $("autoText").value.trim();
+  if (text.length < 3) { showMsg("autoError", "Choose a file or paste some log lines first."); return; }
+  showMsg("autoError", "");
+  const btn = $("autoRun");
+  setBusy(btn, true, "Investigating\u2026");
+  try {
+    const name = $("autoFile").files[0]?.name || $("autoName").textContent || "pasted log";
+    const d = await postJson("/api/investigate", { text, name });
+    renderAuto({ ...d, audit: (await api("/api/investigations/" + d.id)).audit });
+    loadAutoHistory();
+  } catch (err) {
+    showMsg("autoError", "Could not investigate: " + err.message);
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function openInvestigation(id) {
+  try { renderAuto(await api("/api/investigations/" + id)); window.scrollTo({ top: 0, behavior: "smooth" }); } catch (err) { showMsg("autoError", err.message); }
+}
+
+async function loadAutoHistory() {
+  const ul = $("autoHistory");
+  try {
+    const rows = await api("/api/investigations?limit=10");
+    ul.replaceChildren(...(rows.length ? rows.map((r) => h("li", { onclick: () => openInvestigation(r.id) },
+      h("span", { class: "when" }, r.created_at.replace("T", " ").slice(0, 16)), h("span", { class: "txt" }, `#${r.id} ${r.name}: ${r.headline}`), badge(CERT_CLASS[r.certainty] === "good" ? "low" : r.certainty === "medium" ? "medium" : "critical", r.certainty)))
+      : [h("li", {}, emptyNote("Nothing yet. Load the sample incident and run the investigator."))]));
+  } catch { ul.replaceChildren(h("li", {}, emptyNote("Could not load history."))); }
+}
+
+async function onAutoFile() {
+  const file = $("autoFile").files[0];
+  if (!file) return;
+  if (file.size > 400_000) { showMsg("autoError", "That file is larger than 400 KB. Please upload a smaller excerpt."); return; }
+  showMsg("autoError", "");
+  $("autoText").value = await file.text();
+  $("autoName").textContent = file.name;
+}
+
 // ------------------------------------------------------------------ start-up
 async function checkHealth() {
   const pill = $("status");
   try {
-    await api("/api/health");
-    pill.textContent = "model ready";
+    const hz = await api("/api/health");
+    pill.textContent = "model ready" + (hz.version ? " \u00b7 v" + hz.version : "");
     pill.className = "pill ok";
   } catch {
     pill.textContent = "backend offline";
@@ -454,5 +572,9 @@ $("aiSum").addEventListener("click", aiSummary);
 $("logFile").addEventListener("change", onFilePicked);
 $("sampleLog").addEventListener("click", () => { $("logText").value = SAMPLE_LOG; $("logName").textContent = "sample log"; $("logFile").value = ""; });
 $("analyzeLog").addEventListener("click", analyzeLog);
+$("autoRun").addEventListener("click", runAuto);
+$("autoFile").addEventListener("change", onAutoFile);
+$("autoSample").addEventListener("click", () => { $("autoText").value = AUTO_SAMPLE; $("autoName").textContent = "sample incident"; $("autoFile").value = ""; });
+$("autoDl").addEventListener("click", () => { if (autoId != null) window.location.href = `/api/investigations/${autoId}/report.md`; });
 loadHistory();
 checkHealth();

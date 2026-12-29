@@ -168,3 +168,49 @@ def test_summarize_rejects_empty_answers(monkeypatch):
     monkeypatch.setattr(ollama_client.urllib.request, "urlopen", lambda req, timeout=0: _Resp({"response": "  "}))
     with pytest.raises(ollama_client.LLMUnavailable):
         ollama_client.summarize("log", RESULT)
+
+
+# ---------------------------------------------------------------- ASFI 2.0 investigations
+def _result():
+    import investigator
+    from nlp_utils import KB
+    items = [{"line_no": n + 1, "text": f"ERROR [a] timed out {n}", "label": "timeout_latency", "title": KB["timeout_latency"]["title"],
+              "severity": "high", "confidence": 0.9, "unknown": False, "ts": None} for n in range(4)]
+    return investigator.investigate(items, "demo")
+
+
+def test_investigation_roundtrip_and_audit(tmp_db):
+    res = _result()
+    inv_id = tmp_db.add_investigation("demo", 4, res)
+    got = tmp_db.get_investigation(inv_id)
+    assert got["id"] == inv_id and got["headline"] == res["headline"]
+    assert tmp_db.list_investigations()[0]["id"] == inv_id
+    assert [a["event"] for a in tmp_db.audit_for(inv_id)] == ["investigation_created"]
+    assert tmp_db.stats()["investigations"] == 1
+
+
+def test_decisions_are_recorded_once_and_audited(tmp_db):
+    import investigator
+    inv_id = tmp_db.add_investigation("demo", 4, _result())
+    step = tmp_db.decide_action(inv_id, 0, "approve", investigator.dry_run_message)
+    assert step["status"] == "approved" and step["dry_run"].startswith("DRY RUN")
+    rejected = tmp_db.decide_action(inv_id, 1, "reject", investigator.dry_run_message)
+    assert rejected["status"] == "rejected" and rejected["dry_run"] is None
+    with pytest.raises(ValueError):
+        tmp_db.decide_action(inv_id, 0, "reject", investigator.dry_run_message)  # cannot change a decision
+    with pytest.raises(KeyError):
+        tmp_db.decide_action(inv_id, 999, "approve", investigator.dry_run_message)
+    with pytest.raises(KeyError):
+        tmp_db.decide_action(12345, 0, "approve", investigator.dry_run_message)
+    with pytest.raises(ValueError):
+        tmp_db.decide_action(inv_id, 2, "maybe", investigator.dry_run_message)
+    assert [a["event"] for a in tmp_db.audit_for(inv_id)] == ["investigation_created", "step_approved", "step_rejected"]
+    assert tmp_db.get_investigation(inv_id)["plan"][0]["status"] == "approved"
+
+
+def test_investigation_markdown_report(tmp_db):
+    import incident_report
+    inv_id = tmp_db.add_investigation("demo", 4, _result())
+    md = incident_report.build_investigation_markdown(tmp_db.get_investigation(inv_id), tmp_db.audit_for(inv_id))
+    for needle in ["# Investigation #1: demo", "## Hypotheses", "## Remediation plan", "## Audit log", "nothing was changed"]:
+        assert needle in md

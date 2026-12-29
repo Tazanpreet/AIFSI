@@ -139,10 +139,56 @@ def test_report_endpoint_404_then_served(client):
 
 def test_frontend_is_served(client):
     r = client.get("/")
-    assert r.status_code == 200 and "AI System Failure Investigator" in r.text
+    assert r.status_code == 200 and "ASFI 2.0" in r.text
     assert client.get("/app.js").status_code == 200
 
 
 def test_clear_history(client):
     assert client.delete("/api/history").json()["deleted"] >= 1
     assert client.get("/api/history").json() == []
+
+
+# ---------------------------------------------------------------- ASFI 2.0 autonomous investigation
+INCIDENT_LOG = "\n".join(
+    [f"2026-11-01 09:0{n}:00 CRITICAL [embedding-worker] CUDA out of memory: tried to allocate {n}.2 GiB, gpu has 0.7 GiB free" for n in (4, 5, 6)]
+    + [f"2026-11-01 09:{10 + 2 * n}:00 ERROR [chat-api] request timed out after {30 + n} s, latency p95 12 s" for n in range(4)]
+    + ["2026-11-01 09:30:00 INFO health check ok"]
+)
+
+
+def test_version_is_reported(client):
+    assert client.get("/api/health").json()["version"] == "2.0.0"
+
+
+def test_investigate_end_to_end(client):
+    r = client.post("/api/investigate", json={"text": INCIDENT_LOG, "name": "demo.log"})
+    assert r.status_code == 200
+    d = r.json()
+    for key in ["id", "headline", "hypotheses", "cascade", "verification", "plan", "trace", "summary", "patient_zero"]:
+        assert key in d
+    assert d["mode"] == "simulation" and d["summary"]["benign"] >= 1
+    assert all(p["status"] == "pending" for p in d["plan"])
+    again = client.get(f"/api/investigations/{d['id']}").json()
+    assert again["headline"] == d["headline"] and again["audit"][0]["event"] == "investigation_created"
+    assert any(row["id"] == d["id"] for row in client.get("/api/investigations").json())
+
+
+def test_approval_flow_records_a_dry_run_only(client):
+    d = client.post("/api/investigate", json={"text": INCIDENT_LOG}).json()
+    r = client.post(f"/api/investigations/{d['id']}/steps/0", json={"decision": "approve"})
+    assert r.status_code == 200 and r.json()["step"]["dry_run"].startswith("DRY RUN")
+    assert client.post(f"/api/investigations/{d['id']}/steps/0", json={"decision": "reject"}).status_code == 409
+    assert client.post(f"/api/investigations/{d['id']}/steps/999", json={"decision": "approve"}).status_code == 404
+    assert client.post("/api/investigations/99999/steps/0", json={"decision": "approve"}).status_code == 404
+    assert client.post(f"/api/investigations/{d['id']}/steps/1", json={"decision": "maybe"}).status_code == 422
+    events = [a["event"] for a in client.get(f"/api/investigations/{d['id']}").json()["audit"]]
+    assert events == ["investigation_created", "step_approved"]
+
+
+def test_investigation_report_and_validation(client):
+    d = client.post("/api/investigate", json={"text": INCIDENT_LOG}).json()
+    md = client.get(f"/api/investigations/{d['id']}/report.md")
+    assert md.status_code == 200 and "attachment" in md.headers["content-disposition"] and "## Hypotheses" in md.text
+    assert client.get("/api/investigations/99999").status_code == 404
+    assert client.get("/api/investigations/99999/report.md").status_code == 404
+    assert client.post("/api/investigate", json={"text": "  \n \n"}).status_code in (400, 422)

@@ -3,21 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI System Failure Investigator</title>
+  <title>ASFI 2.0 - Autonomous System Failure Investigator</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233b5bdb'/%3E%3Cpath d='M16 7l9 16H7z' fill='none' stroke='white' stroke-width='2.4' stroke-linejoin='round'/%3E%3Cpath d='M16 13v5M16 20.5v.5' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="top">
     <div>
-      <h1>AI System Failure Investigator</h1>
-      <p class="sub">Paste an error log from an AI system. The model reads it, tells you what kind of failure it is and how sure it is, shows the words that gave it away, and suggests what to check first.</p>
+      <h1>ASFI 2.0 <small class="ver">Autonomous System Failure Investigator</small></h1>
+      <p class="sub">Paste an error log from an AI system. The model tells you what kind of failure it is and how sure it is. The autonomous investigator reads a whole log, finds the first failure, traces what caused what, ranks the likely root causes, checks its own work and drafts a plan that waits for your approval.</p>
     </div>
     <span id="status" class="pill">connecting…</span>
   </header>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="investigate" role="tab">Investigate</button>
+    <button class="tab" data-tab="auto" role="tab">Autonomous investigation</button>
     <button class="tab" data-tab="logs" role="tab">Log file analysis</button>
     <button class="tab" data-tab="dashboard" role="tab">Dashboard</button>
     <button class="tab" data-tab="overview" role="tab">Model overview</button>
@@ -105,6 +106,58 @@
       </div>
     </section>
 
+    <!-- ============ Autonomous investigation (ASFI 2.0) ============ -->
+    <section id="tab-auto" class="tabpane" hidden>
+      <details class="how card">
+        <summary>What does the autonomous investigator do?</summary>
+        <ol>
+          <li><strong>Reads the whole log</strong> and classifies every line with the trained model.</li>
+          <li><strong>Investigates on its own</strong> in seven steps: triage, cluster repeats, find the first failure, link causes to effects, rank root-cause hypotheses, check its own evidence and draft a plan.</li>
+          <li><strong>Stays safe.</strong> It never touches a real system. Every plan step waits for you, and approving one only records a dry run in an audit log.</li>
+        </ol>
+      </details>
+      <div class="card input">
+        <label for="autoText">Log to investigate (one event per line, up to 500 lines)</label>
+        <div class="row tight">
+          <input type="file" id="autoFile" accept=".log,.txt,.csv,text/plain" />
+          <button id="autoSample" class="ghost small">Load a sample incident</button>
+        </div>
+        <textarea id="autoText" rows="7" placeholder="…or paste several log lines here (timestamps like 2026-11-01 09:04:00 give the best results)"></textarea>
+        <div class="row">
+          <button id="autoRun" class="primary">Run autonomous investigation</button>
+          <span id="autoName" class="hint"></span>
+        </div>
+        <p id="autoError" class="error" hidden></p>
+      </div>
+      <div id="autoResult" hidden>
+        <div class="card headcard">
+          <div class="row between">
+            <h2 id="autoHeadline"></h2>
+            <span id="autoCert" class="badge"></span>
+          </div>
+          <p id="autoNeeds" class="warn" hidden></p>
+          <div id="autoTiles" class="tiles"></div>
+          <div class="row tight"><button id="autoDl" class="small">Download investigation report</button></div>
+        </div>
+        <div class="grid">
+          <div class="card"><h2>What the agent did</h2><ol id="autoTrace" class="trace"></ol></div>
+          <div class="card"><h2>Cause and effect</h2><div id="autoCascade"></div></div>
+        </div>
+        <div class="card"><h2>Root-cause hypotheses <small>(ranked)</small></h2><div id="autoHyps"></div></div>
+        <div class="card"><h2>Self-check</h2><ul id="autoChecks" class="checks"></ul><p id="autoGaps" class="muted"></p></div>
+        <div class="card">
+          <h2>Remediation plan <small>(simulation: approving records a dry run only)</small></h2>
+          <div id="autoPlan"></div>
+          <h2 class="gap">Audit log</h2>
+          <ul id="autoAudit" class="audit"></ul>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Past autonomous investigations</h2>
+        <ul id="autoHistory" class="history"></ul>
+      </div>
+    </section>
+
     <!-- ============ Log file analysis ============ -->
     <section id="tab-logs" class="tabpane" hidden>
       <div class="card input">
@@ -175,7 +228,7 @@
     </section>
   </main>
 
-  <footer class="foot">Suggestions only: nothing here changes your systems. The model learned from example logs, so check its answer before you act on it.</footer>
+  <footer class="foot">Simulation only: nothing here changes your systems, and every plan step needs your approval. The model learned from example logs, so check its answer before you act on it.</footer>
 
   <script src="app.js"></script>
 </body>

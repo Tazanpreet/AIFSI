@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "ml"))
 sys.path.insert(0, str(ROOT / "backend"))
 
 import incident_report  # noqa: E402
+import investigator  # noqa: E402
 import loganalysis  # noqa: E402
 import ollama_client  # noqa: E402
 import storage  # noqa: E402
@@ -44,12 +45,18 @@ SIM_THRESHOLD = float(os.environ.get("AIFSI_SIMILARITY_THRESHOLD", "0.85"))
 
 storage.init()
 
-app = FastAPI(title="AI System Failure Investigator")
+APP_VERSION = "2.0.0"
+
+app = FastAPI(title="ASFI 2.0 - Autonomous System Failure Investigator", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 class AnalyzeIn(BaseModel):
     text: str = Field(min_length=3, max_length=5000)
+
+
+class DecisionIn(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
 
 
 class LogIn(BaseModel):
@@ -106,7 +113,7 @@ def find_similar(vec: torch.Tensor, limit: int = 3) -> list[dict]:
 # ---------------------------------------------------------------- endpoints
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "classes": LABELS, "model_id": MODEL_ID, "unknown_threshold": UNKNOWN_THRESHOLD}
+    return {"status": "ok", "version": APP_VERSION, "classes": LABELS, "model_id": MODEL_ID, "unknown_threshold": UNKNOWN_THRESHOLD}
 
 
 @app.post("/api/analyze")
@@ -154,9 +161,9 @@ def analyze(body: AnalyzeIn):
     return {"id": incident_id, **result}
 
 
-@app.post("/api/analyze-log")
-def analyze_log(body: LogIn):
-    all_lines = loganalysis.split_lines(body.text, max_lines=10**9)
+def classify_log(text: str):
+    """Shared by log analysis and the autonomous investigator: returns (items, truncated)."""
+    all_lines = loganalysis.split_lines(text, max_lines=10**9)
     if not all_lines:
         raise HTTPException(400, "No readable lines found")
     lines = all_lines[:loganalysis.MAX_LINES]
@@ -170,10 +177,67 @@ def analyze_log(body: LogIn):
             "severity": KB[label]["severity"], "confidence": round(d["confidence"], 3),
             "unknown": d["unknown"], "ts": ts.isoformat() if ts else None,
         })
+    return items, len(all_lines) > len(lines)
+
+
+@app.post("/api/analyze-log")
+def analyze_log(body: LogIn):
+    items, truncated = classify_log(body.text)
     summary = loganalysis.summarize(items)
     name = body.name or "pasted log"
     run_id = storage.add_log_run(name, len(items), summary)
-    return {"run_id": run_id, "name": name, "truncated": len(all_lines) > len(lines), "summary": summary, "lines": items}
+    return {"run_id": run_id, "name": name, "truncated": truncated, "summary": summary, "lines": items}
+
+
+# ---------------------------------------------------------------- ASFI 2.0: autonomous investigation
+@app.post("/api/investigate")
+def investigate(body: LogIn):
+    """Run the autonomous investigation loop over a whole log (suggestions and a dry-run plan only)."""
+    items, truncated = classify_log(body.text)
+    name = body.name or "pasted log"
+    result = investigator.investigate(items, name=name)
+    result["truncated"] = truncated
+    inv_id = storage.add_investigation(name, len(items), result)
+    return {"id": inv_id, **result}
+
+
+@app.get("/api/investigations")
+def investigations(limit: int = Query(10, ge=1, le=50)):
+    return storage.list_investigations(limit)
+
+
+def _investigation_or_404(inv_id: int) -> dict:
+    inv = storage.get_investigation(inv_id)
+    if inv is None:
+        raise HTTPException(404, "Investigation not found")
+    return inv
+
+
+@app.get("/api/investigations/{inv_id}")
+def get_investigation(inv_id: int):
+    return {**_investigation_or_404(inv_id), "audit": storage.audit_for(inv_id)}
+
+
+@app.post("/api/investigations/{inv_id}/steps/{step_id}")
+def decide_step(inv_id: int, step_id: int, body: DecisionIn):
+    """A human approves or rejects one plan step. Approving records a DRY RUN only."""
+    try:
+        action = storage.decide_action(inv_id, step_id, body.decision, investigator.dry_run_message)
+    except KeyError as e:
+        raise HTTPException(404, f"{e.args[0].capitalize()} not found")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"step": action, "audit": storage.audit_for(inv_id)}
+
+
+@app.get("/api/investigations/{inv_id}/report.md")
+def investigation_report(inv_id: int):
+    inv = _investigation_or_404(inv_id)
+    return PlainTextResponse(
+        incident_report.build_investigation_markdown(inv, storage.audit_for(inv_id)),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="investigation-{inv_id}.md"'},
+    )
 
 
 @app.get("/api/history")

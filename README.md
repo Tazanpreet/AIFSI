@@ -1,8 +1,10 @@
-# AI System Failure Investigator
+# ASFI 2.0 - Autonomous System Failure Investigator
+
+> **What's new in 2.0:** an autonomous investigator that reads a whole log, finds the first failure, traces cause and effect, ranks root-cause hypotheses, checks its own evidence and drafts a remediation plan that needs your approval. See [Autonomous investigation](#autonomous-investigation-new-in-20).
 
 Paste a log or error from an AI system (LLM app, RAG pipeline, agent, ML service) and a small trained model (built with PyTorch) tells you what kind of failure it is, how sure it is, which words gave it away, and what to check first. It can also analyze whole log files, track investigations in a database and compare itself with a classic NLP baseline.
 
-**Safety by design:** it only gives suggestions. It never changes any system by itself.
+**Safety by design:** it only gives suggestions. It never changes any system by itself. In 2.0 every plan step waits for a human, and approving one only records a dry run in an audit log.
 
 **Stack (all free, no paid APIs):** HTML + CSS + JavaScript (no build step) · Python · FastAPI · PyTorch (CPU) · scikit-learn · SQLite · pytest · Docker · GitHub Actions. Ollama is optional.
 
@@ -10,6 +12,7 @@ Paste a log or error from an AI system (LLM app, RAG pipeline, agent, ML service
 
 | Area | What it does |
 |---|---|
+| **Autonomous investigation (2.0)** | 7-step agent loop over a whole log: triage, clustering, first failure, cause-and-effect cascade, ranked root-cause hypotheses, self-check, approval-gated dry-run plan, audit log, report |
 | Diagnosis | BiGRU classifier over 9 failure types, severity, confidence, probability bars |
 | Evidence | Highlights the words that influenced the prediction (token occlusion) |
 | NLP extraction | Regex entities: timestamps, HTTP codes, latencies, exceptions, memory sizes, request IDs |
@@ -45,7 +48,7 @@ flowchart LR
 ai-system-failure-investigator/
 ├── ml/              textproc.py (tokenizer) · common.py (model) · dataset.py (synthetic logs)
 │                    data.py (CSV loading) · train.py · evaluate.py
-├── backend/         main.py (API) · storage.py (SQLite) · loganalysis.py · incident_report.py
+├── backend/         main.py (API) · investigator.py (2.0 agent loop) · storage.py (SQLite) · loganalysis.py · incident_report.py
 │                    nlp_utils.py (entities + advice) · ollama_client.py
 ├── frontend/        index.html · style.css · app.js
 ├── datasets/        custom_logs.csv (your TRAINING lines) · holdout_logs.csv (TEST lines, never trained on)
@@ -71,7 +74,8 @@ Open **http://127.0.0.1:8000**. Run all commands from the project root.
 
 > **Upgrading from the earlier version?** The model code changed, so run `python ml\train.py` again before starting the server.
 
-### The four tabs
+### The five tabs
+0. **Autonomous investigation** (new): click *Load a sample incident*, then **Run autonomous investigation**.
 1. **Investigate**: click an example chip (try *Unclear* to see the unknown handling), then **Investigate**.
 2. **Log file analysis**: click *Load a sample log*, then **Analyze log**. Or upload any `.log` / `.txt` file.
 3. **Dashboard**: totals and charts from everything you have analyzed.
@@ -79,6 +83,24 @@ Open **http://127.0.0.1:8000**. Run all commands from the project root.
 
 ### Optional: AI-written summaries (free, local)
 Install Ollama from ollama.com, then `ollama pull llama3.2:1b`, keep Ollama running, and click **Write AI summary**. Nothing leaves your PC. Without Ollama the button shows a friendly message and everything else works.
+
+## Autonomous investigation (new in 2.0)
+
+`backend/investigator.py` (pure Python, no PyTorch needed) takes the per-line diagnoses of a log and runs seven steps:
+
+| Step | What it does |
+|---|---|
+| Triage | Splits lines into failures, unclear lines and routine INFO/DEBUG lines (the classifier only knows failures, so routine lines are set aside) |
+| Cluster | Groups repeats of the same event (numbers, IDs, timestamps removed) |
+| First failure | Finds the earliest failure by timestamp, or by line order if timestamps are missing |
+| Correlate | Links failure types that plausibly caused each other (for example memory exhaustion, then timeouts, then tool errors). A cause must appear before its effect |
+| Hypothesize | Scores each category on explanatory power, earliness, severity, frequency and classifier confidence. Symptoms of something upstream are penalised, so root causes outrank them |
+| Verify | Five self-checks (enough failures, few unclear lines, reliable ordering, confident classifier, clear leader) give a high/medium/low certainty. Low means a human must review |
+| Plan | Read-only steps first, then changes, each with a risk level. Every step starts as pending |
+
+API: `POST /api/investigate`, `GET /api/investigations`, `GET /api/investigations/{id}`, `POST /api/investigations/{id}/steps/{step}` with `{"decision": "approve" | "reject"}`, `GET /api/investigations/{id}/report.md`. A decision can only be made once and is written to the audit log. The cause-and-effect rules are the `CAUSAL_RULES` list at the top of `investigator.py`: add your own.
+
+Limits: the cause-and-effect links are rule-based hints, not proof, and the classifier is only as good as its training data. Treat the output as a well-organised starting point.
 
 ## Run the tests
 
